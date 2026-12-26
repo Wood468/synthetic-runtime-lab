@@ -1,4 +1,4 @@
-name: Offline synthetic app installation
+name: Offline synthetic integrity and installation boundary
 on:
   workflow_dispatch:
 permissions: {}
@@ -56,9 +56,11 @@ jobs:
           printf 'int main(void) { return 0; }\n' > fixture.c
           gcc -static -Wall -Wextra -Werror fixture.c -o transfer/fixture
           ./transfer/fixture
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/sh docker:29.8.2-cli -ec 'sha256sum /usr/local/bin/docker /bin/busybox' > transfer/builder-files.sha256
+          test "$(wc -l < transfer/builder-files.sha256)" = 2
           printf '%s\n' 'FROM scratch' 'COPY fixture /fixture' 'ENTRYPOINT ["/fixture"]' > transfer/Dockerfile
           printf '%s\n' 'name: Synthetic TG01' 'version: "1.0.0"' 'slug: tg01_fixture' 'description: Disposable synthetic fixture' 'arch: [amd64]' 'startup: application' 'boot: manual' 'options: {}' 'schema: {}' > transfer/config.yaml
-          (cd transfer && sha256sum builder.tar fixture Dockerfile config.yaml diffids > SHA256SUMS)
+          (cd transfer && sha256sum builder.tar fixture Dockerfile config.yaml diffids builder-files.sha256 > SHA256SUMS)
           export TRANSFER_SUM=$(sha256sum transfer/SHA256SUMS | cut -d' ' -f1)
           printf '%s\n' "$TRANSFER_SUM" > transfer.sum
           truncate -s 512M transfer.img
@@ -154,6 +156,7 @@ jobs:
               print(out)
               if out.splitlines()[-2:]!=['CMD_RC=0','CMD_END']: raise RuntimeError("guest command rejected")
               return out
+          command("containerd --version; docker version --format '{{.Server.Version}}'; runc --version")
           digest=os.environ['TRANSFER_SUM']
           if not re.fullmatch('[0-9a-f]{64}',digest): raise RuntimeError("bad transfer digest")
           command("set -e; dev=/dev/disk/by-id/virtio-TG01TRANSFER; test -b \"$dev\"; test \"$(blockdev --getro \"$dev\")\" = 1; mkdir /tmp/tg01-transfer; mount -t ext4 -o ro,noload,nodev,nosuid,noexec \"$dev\" /tmp/tg01-transfer; cd /tmp/tg01-transfer; echo '"+digest+"  SHA256SUMS' | sha256sum -c -; sha256sum -c SHA256SUMS")
@@ -163,19 +166,15 @@ jobs:
           command("set -e; cat /mnt/data/tg01-reexport/manifest.json; cat /mnt/data/tg01-reexport/index.json")
           command("set -e; test \"$(docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' docker:29.8.2-cli)\" = \"$(cat /tmp/tg01-transfer/diffids)\"; echo GUEST_LAYER_IDENTITY_PASS")
           command("set -e; rm -rf /mnt/data/tg01-reexport /mnt/data/tg01-reexport.tar")
+          command("set -e; docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges -v /tmp/tg01-transfer/builder-files.sha256:/expected:ro --entrypoint /bin/sh docker:29.8.2-cli -ec 'sha256sum -c /expected'")
+          print("GUEST_BUILDER_FILESYSTEM_PASS")
           print("BUILDER_CONTENT_GATE_PASS")
           command("set -e; root=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}' hassio_supervisor); test \"$root\" = /mnt/data/supervisor; test -d \"$root/apps/local\"; dest=\"$root/apps/local/tg01_fixture\"; mkdir \"$dest\"; cp /tmp/tg01-transfer/config.yaml /tmp/tg01-transfer/Dockerfile /tmp/tg01-transfer/fixture \"$dest/\"; umount /tmp/tg01-transfer")
           command("timeout 90 ha store reload",110)
           command("timeout 30 ha addons info local_tg01_fixture --raw-json",45)
-          command("timeout 180 ha addons install local_tg01_fixture",200)
-          command("timeout 30 ha addons info local_tg01_fixture --raw-json",45)
-          installed=command("timeout 30 ha supervisor info --raw-json",45)
-          records=[json.loads(x) for x in installed.splitlines() if x.startswith("{")]
-          assert len(records)==1 and records[0]["result"]=="ok"
-          apps=records[0]["data"]["addons"]
-          assert any(a.get("slug")=="local_tg01_fixture" and a.get("version")=="1.0.0" for a in apps)
-          print("SUPERVISOR_INSTALLED_STATE_PASS")
-          print("SYNTHETIC_INSTALL_COMMANDS_PASS")
+          # The normal Supervisor install is blocked in the NIC-less guest (B77).
+          # Do not bypass it. This run establishes only the offline integrity boundary.
+          print("SUPERVISOR_INSTALL_HOLD_NO_INTERNET")
           PY
       - name: Remove disposable guest
         if: always()
