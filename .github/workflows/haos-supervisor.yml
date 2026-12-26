@@ -82,7 +82,7 @@ jobs:
           if not re.search(rb'(?m)^VERSION_ID="?18\.4"?\r?$',out): raise RuntimeError("OS version not confirmed")
           if not re.search(rb'(?m)^active\r?$',out): raise RuntimeError("Docker not active")
           print("OFFLINE_OS_DOCKER_PASS")
-          s.sendall(b"printf 'SUP_%s\\n' BEGIN; timeout 90 ha supervisor info --raw-json; printf 'SUP_RC=%s\\n' $?; printf 'SUP_%s\\n' END\r")
+          s.sendall(b"printf 'SUP_%s\\n' BEGIN; timeout 90 ha supervisor info --raw-json; printf '\\nSUP_RC=%s\\n' $?; printf 'SUP_%s\\n' END\r")
           expect(rb"SUP_BEGIN\r?\n",30)
           out=expect(rb"SUP_END\r?\n",110)
           print(out.decode(errors="replace"))
