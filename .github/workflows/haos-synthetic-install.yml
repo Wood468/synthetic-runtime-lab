@@ -28,6 +28,16 @@ jobs:
           test "$(docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}}' "$ref")" = 'sha256:573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd linux amd64'
           docker tag "$ref" docker:29.8.2-cli
           docker save -o transfer/builder.tar docker:29.8.2-cli
+          python3 - <<'PY'
+          import tarfile,json,hashlib
+          with tarfile.open('transfer/builder.tar') as t:
+              entries=json.load(t.extractfile('manifest.json'))
+              assert len(entries)==1
+              raw=t.extractfile(entries[0]['Config']).read()
+              digest='sha256:'+hashlib.sha256(raw).hexdigest()
+              assert digest=='sha256:573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd'
+              print('ARCHIVE_CONFIG_DIGEST='+digest)
+          PY
           printf 'int main(void) { return 0; }\n' > fixture.c
           gcc -static -Wall -Wextra -Werror fixture.c -o transfer/fixture
           ./transfer/fixture
@@ -131,7 +141,7 @@ jobs:
           digest=os.environ['TRANSFER_SUM']
           if not re.fullmatch('[0-9a-f]{64}',digest): raise RuntimeError("bad transfer digest")
           command("set -e; dev=/dev/disk/by-id/virtio-TG01TRANSFER; test -b \"$dev\"; test \"$(blockdev --getro \"$dev\")\" = 1; mkdir /tmp/tg01-transfer; mount -t ext4 -o ro,noload,nodev,nosuid,noexec \"$dev\" /tmp/tg01-transfer; cd /tmp/tg01-transfer; echo '"+digest+"  SHA256SUMS' | sha256sum -c -; sha256sum -c SHA256SUMS")
-          command("set -e; docker load -i /tmp/tg01-transfer/builder.tar; test \"$(docker image inspect --format '{{.Id}}' docker:29.8.2-cli)\" = sha256:573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd",120)
+          command("set -e; docker load -i /tmp/tg01-transfer/builder.tar; docker image inspect --format 'ID={{.Id}} OS={{.Os}} ARCH={{.Architecture}} DIGESTS={{json .RepoDigests}}' docker:29.8.2-cli; test \"$(docker image inspect --format '{{.Id}}' docker:29.8.2-cli)\" = sha256:573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd",120)
           command("set -e; root=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}' hassio_supervisor); test \"$root\" = /mnt/data/supervisor; test -d \"$root/apps/local\"; dest=\"$root/apps/local/tg01_fixture\"; mkdir \"$dest\"; cp /tmp/tg01-transfer/config.yaml /tmp/tg01-transfer/Dockerfile /tmp/tg01-transfer/fixture \"$dest/\"; umount /tmp/tg01-transfer")
           command("timeout 90 ha store reload",110)
           command("timeout 30 ha addons info local_tg01_fixture --raw-json",45)
