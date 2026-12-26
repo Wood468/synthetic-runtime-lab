@@ -153,16 +153,28 @@ jobs:
               out=expect(rb"(?m)^CMD_END\r?\n",seconds).decode(errors="replace")
               print(out)
               if out.splitlines()[-2:]!=['CMD_RC=0','CMD_END']: raise RuntimeError("guest command rejected")
+              return out
           digest=os.environ['TRANSFER_SUM']
           if not re.fullmatch('[0-9a-f]{64}',digest): raise RuntimeError("bad transfer digest")
           command("set -e; dev=/dev/disk/by-id/virtio-TG01TRANSFER; test -b \"$dev\"; test \"$(blockdev --getro \"$dev\")\" = 1; mkdir /tmp/tg01-transfer; mount -t ext4 -o ro,noload,nodev,nosuid,noexec \"$dev\" /tmp/tg01-transfer; cd /tmp/tg01-transfer; echo '"+digest+"  SHA256SUMS' | sha256sum -c -; sha256sum -c SHA256SUMS")
-          command("set -e; docker load -i /tmp/tg01-transfer/builder.tar; docker image inspect --format 'ID={{.Id}} OS={{.Os}} ARCH={{.Architecture}}' docker:29.8.2-cli; test \"$(docker image inspect --format '{{.Os}}/{{.Architecture}}' docker:29.8.2-cli)\" = linux/amd64; df -k /mnt/data; test \"$(df -Pk /mnt/data | tail -1 | awk '{print $4}')\" -gt 1048576; docker save -o /mnt/data/tg01-reexport.tar docker:29.8.2-cli; mkdir /mnt/data/tg01-reexport; tar -xf /mnt/data/tg01-reexport.tar -C /mnt/data/tg01-reexport; test -f /mnt/data/tg01-reexport/blobs/sha256/573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd; echo '573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd  /mnt/data/tg01-reexport/blobs/sha256/573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd' | sha256sum -c -; cat /mnt/data/tg01-reexport/manifest.json; cat /mnt/data/tg01-reexport/index.json; test \"$(docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' docker:29.8.2-cli | sed '/^$/d')\" = \"$(cat /tmp/tg01-transfer/diffids)\"; echo GUEST_LAYER_IDENTITY_PASS; rm -rf /mnt/data/tg01-reexport /mnt/data/tg01-reexport.tar",120)
+          command("set -e; docker load -i /tmp/tg01-transfer/builder.tar; test \"$(docker image inspect --format '{{.Os}}/{{.Architecture}}' docker:29.8.2-cli)\" = linux/amd64",120)
+          command("set -e; df -k /mnt/data; test \"$(df -Pk /mnt/data | tail -1 | awk '{print $4}')\" -gt 1048576; docker save -o /mnt/data/tg01-reexport.tar docker:29.8.2-cli",120)
+          command("set -e; mkdir /mnt/data/tg01-reexport; tar -xf /mnt/data/tg01-reexport.tar -C /mnt/data/tg01-reexport; cd /mnt/data/tg01-reexport; echo '573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd  blobs/sha256/573523b645933b0de300a1a5cafc236173dd8463df56a59a76dcc382feeaf7dd' | sha256sum -c -",120)
+          command("set -e; cat /mnt/data/tg01-reexport/manifest.json; cat /mnt/data/tg01-reexport/index.json")
+          command("set -e; test \"$(docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' docker:29.8.2-cli)\" = \"$(cat /tmp/tg01-transfer/diffids)\"; echo GUEST_LAYER_IDENTITY_PASS")
+          command("set -e; rm -rf /mnt/data/tg01-reexport /mnt/data/tg01-reexport.tar")
           print("BUILDER_CONTENT_GATE_PASS")
           command("set -e; root=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}' hassio_supervisor); test \"$root\" = /mnt/data/supervisor; test -d \"$root/apps/local\"; dest=\"$root/apps/local/tg01_fixture\"; mkdir \"$dest\"; cp /tmp/tg01-transfer/config.yaml /tmp/tg01-transfer/Dockerfile /tmp/tg01-transfer/fixture \"$dest/\"; umount /tmp/tg01-transfer")
           command("timeout 90 ha store reload",110)
           command("timeout 30 ha addons info local_tg01_fixture --raw-json",45)
           command("timeout 180 ha addons install local_tg01_fixture",200)
           command("timeout 30 ha addons info local_tg01_fixture --raw-json",45)
+          installed=command("timeout 30 ha supervisor info --raw-json",45)
+          records=[json.loads(x) for x in installed.splitlines() if x.startswith("{")]
+          assert len(records)==1 and records[0]["result"]=="ok"
+          apps=records[0]["data"]["addons"]
+          assert any(a.get("slug")=="local_tg01_fixture" and a.get("version")=="1.0.0" for a in apps)
+          print("SUPERVISOR_INSTALLED_STATE_PASS")
           print("SYNTHETIC_INSTALL_COMMANDS_PASS")
           PY
       - name: Remove disposable guest
