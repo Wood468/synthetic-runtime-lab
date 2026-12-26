@@ -1,0 +1,122 @@
+name: Offline HAOS engine inventory
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  guest:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Acquire signed Ubuntu packages and pinned public HAOS image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::AllowInsecureRepositories=false update
+          sudo apt-get -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false install qemu-system-x86 qemu-utils ovmf
+          dpkg-query -W qemu-system-x86 qemu-utils ovmf
+          mkdir -m 700 "$RUNNER_TEMP/haos-lab"
+          cd "$RUNNER_TEMP/haos-lab"
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-time 180 --output guest.qcow2.xz https://github.com/home-assistant/operating-system/releases/download/18.4/haos_ova-18.4.qcow2.xz
+          test "$(stat -c %s guest.qcow2.xz)" = 508539728
+          echo '756ec485b1b153099ca53e88a5eebd63a801d56b791afe5c6d63ef94a35dc02d  guest.qcow2.xz' | sha256sum -c -
+          xz -d guest.qcow2.xz
+          qemu-img info guest.qcow2
+      - name: Inspect offline guest console
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/haos-lab"
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+          test -r /usr/share/OVMF/OVMF_CODE_4M.fd
+          # Local Unix serial socket only; no guest NIC or host shares.
+          sudo -n setpriv --reuid="$(id -u)" --regid="$(id -g)" --groups="$(getent group kvm | cut -d: -f3)" --no-new-privs \
+            timeout --kill-after=10s 360s qemu-system-x86_64 \
+            -machine q35,accel=kvm -cpu host -m 4096 -smp 2 \
+            -nodefaults -display none -monitor none -nic none \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive if=virtio,format=qcow2,file=guest.qcow2,snapshot=on \
+            -serial unix:console.sock,server=on,wait=off -no-reboot &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import socket,time,re
+          deadline=time.monotonic()+300
+          s=socket.socket(socket.AF_UNIX)
+          while True:
+              try:
+                  s.connect("console.sock")
+                  break
+              except (FileNotFoundError,ConnectionRefusedError):
+                  if time.monotonic()>deadline: raise
+                  time.sleep(.2)
+          s.settimeout(1)
+          buf=b""
+          def expect(pattern,seconds):
+              global buf
+              end=min(deadline,time.monotonic()+seconds)
+              while time.monotonic()<end:
+                  m=re.search(pattern,buf)
+                  if m:
+                      out=buf[:m.end()]
+                      buf=buf[m.end():]
+                      return out
+                  try:
+                      chunk=s.recv(65536)
+                      if not chunk: raise RuntimeError("console closed")
+                      buf+=chunk
+                      if len(buf)>2000000: raise RuntimeError("console limit")
+                  except socket.timeout: pass
+              print(buf[-4000:].decode(errors="replace"))
+              raise RuntimeError("console expectation timeout")
+          s.sendall(b"\r")
+          expect(rb"(?m)^homeassistant login:[ \t]*",180)
+          s.sendall(b"root\r")
+          expect(rb"# ",30)
+          # Fixed read-only commands; marker split prevents command echo matching.
+          s.sendall(b"printf 'LAB_%s\\n' BEGIN; cat /etc/os-release; systemctl is-active docker; docker ps; printf 'LAB_%s\\n' END\r")
+          expect(rb"LAB_BEGIN\r?\n",30)
+          out=expect(rb"LAB_END\r?\n",30)
+          print(out.decode(errors="replace"))
+          if not re.search(rb'(?m)^VERSION_ID="?18\.4"?\r?$',out): raise RuntimeError("OS version not confirmed")
+          if not re.search(rb'(?m)^active\r?$',out): raise RuntimeError("Docker not active")
+          print("OFFLINE_OS_DOCKER_PASS")
+          s.sendall(b"printf 'SUP_%s\\n' BEGIN; timeout 90 ha supervisor info --raw-json; printf '\\nSUP_RC=%s\\n' $?; printf 'SUP_%s\\n' END\r")
+          expect(rb"SUP_BEGIN\r?\n",30)
+          out=expect(rb"SUP_END\r?\n",110)
+          print(out.decode(errors="replace"))
+          import json
+          lines=out.decode(errors="replace").splitlines()
+          if "SUP_RC=0" not in lines: raise RuntimeError("Supervisor CLI failed")
+          data=None
+          for line in lines:
+              try:
+                  candidate=json.loads(line)
+                  if isinstance(candidate,dict) and candidate.get("result")=="ok": data=candidate.get("data")
+              except ValueError: pass
+          if not isinstance(data,dict) or not data.get("version"): raise RuntimeError("Supervisor API response not verified")
+          print("SUPERVISOR_API_RESPONSE_PASS")
+          if data.get("version") != "2026.10.4": raise RuntimeError("unexpected Supervisor version")
+          if data.get("healthy") is not True: raise RuntimeError("Supervisor not healthy")
+          print("SUPERVISOR_HEALTH_PASS")
+          s.sendall(b"printf 'ENG_%s\\n' BEGIN; timeout 20 docker version --format '{{.Server.Version}}'; printf '\\nENG_RC=%s\\n' $?; printf 'ENG_%s\\n' END\r")
+          expect(rb"(?m)^ENG_BEGIN\r?\n",30)
+          out=expect(rb"(?m)^ENG_END\r?\n",30)
+          lines=out.decode().splitlines()
+          if lines[-2:] != ['ENG_RC=0','ENG_END']: raise RuntimeError("engine probe failed")
+          versions=[x for x in lines[:-2] if re.fullmatch(r'\d+\.\d+\.\d+',x)]
+          if len(versions)!=1: raise RuntimeError("engine version ambiguous")
+          print("GUEST_DOCKER_VERSION="+versions[0])
+          s.sendall(b"printf 'IMG_%s\\n' BEGIN; timeout 20 docker image ls --digests --no-trunc; printf '\\nIMG_RC=%s\\n' $?; printf 'IMG_%s\\n' END\r")
+          expect(rb"(?m)^IMG_BEGIN\r?\n",30)
+          out=expect(rb"(?m)^IMG_END\r?\n",30)
+          lines=out.decode().splitlines()
+          if lines[-2:] != ['IMG_RC=0','IMG_END']: raise RuntimeError("inventory probe failed")
+          print(out.decode())
+          print("GUEST_ENGINE_INVENTORY_PASS")
+          PY
+      - name: Remove disposable guest
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/haos-lab"
