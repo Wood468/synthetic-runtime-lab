@@ -71,8 +71,8 @@ jobs:
               print(buf[-4000:].decode(errors="replace"))
               raise RuntimeError("console expectation timeout")
           s.sendall(b"\r")
-          expect(rb"ha >|ha > ",180)
-          s.sendall(b"login\r")
+          expect(rb"(?m)^homeassistant login:[ \t]*",180)
+          s.sendall(b"root\r")
           expect(rb"# ",30)
           # Fixed read-only commands; marker split prevents command echo matching.
           s.sendall(b"printf 'LAB_%s\\n' BEGIN; cat /etc/os-release; systemctl is-active docker; docker ps; printf 'LAB_%s\\n' END\r")
