@@ -1,0 +1,145 @@
+name: TG01 synthetic DNS binding acceptance
+on: workflow_dispatch
+permissions: {}
+jobs:
+  packet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Acquire signed networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o APT::Get::AllowUnauthenticated=false nftables iproute2
+          dpkg-query -W nftables iproute2
+      - name: Two namespace packet acceptance
+        run: |
+          sudo unshare --mount --net --propagation private bash -s <<'LAB'
+          set -euo pipefail
+          test "$(ip -o link show | wc -l)" = 1
+          ip link show lo >/dev/null
+          mkdir -p /run/netns
+          mount -t tmpfs tmpfs /run/netns
+          mount -t tmpfs tmpfs /tmp
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            set +e
+            for n in client server; do
+              for p in $(ip netns pids "$n" 2>/dev/null); do kill -KILL "$p" || rc=1; done
+              for attempt in {1..20}; do
+                [[ -z $(ip netns pids "$n" 2>/dev/null) ]] && break
+                sleep .1
+              done
+              [[ -z $(ip netns pids "$n" 2>/dev/null) ]] || rc=1
+              ip netns del "$n" 2>/dev/null
+            done
+            [[ -z $(ip netns list) && $(ip -o link show | wc -l) = 1 ]] || rc=1
+            umount /run/netns || rc=1
+            umount /tmp || rc=1
+            [[ $rc != 0 ]] || echo CLEANUP_PASS
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          ip netns add client
+          ip netns add server
+          ip link add c0 type veth peer name s0
+          ip link set c0 netns client
+          ip link set s0 netns server
+          for n in client server; do
+            ip netns exec "$n" sysctl -qw net.ipv6.conf.all.disable_ipv6=1
+            ip netns exec "$n" sysctl -qw net.ipv6.conf.default.disable_ipv6=1
+          done
+          ip -n client addr add 192.0.2.1/24 dev c0
+          ip -n server addr add 192.0.2.2/24 dev s0
+          ip -n server addr add 192.0.2.3/24 dev s0
+          ip netns exec client nft -f - <<'RULES'
+          table inet tg {
+            chain input { type filter hook input priority 0; policy drop; ip saddr 192.0.2.2 ip daddr 192.0.2.1 tcp sport 8080 ct state established accept; counter drop; }
+            chain output { type filter hook output priority 0; policy drop; ip saddr 192.0.2.1 ip daddr 192.0.2.2 tcp dport 8080 ct state new,established accept; counter drop; }
+            chain forward { type filter hook forward priority 0; policy drop; }
+          }
+          RULES
+          ip netns exec server nft -f - <<'RULES'
+          table inet tg {
+            chain input { type filter hook input priority 0; policy drop; ip saddr 192.0.2.1 ip daddr 192.0.2.2 tcp dport 8080 ct state new,established accept; counter drop; }
+            chain output { type filter hook output priority 0; policy drop; ip saddr 192.0.2.2 ip daddr 192.0.2.1 tcp sport 8080 ct state established accept; counter drop; }
+            chain forward { type filter hook forward priority 0; policy drop; }
+          }
+          RULES
+          ip -n client link set c0 up
+          ip -n server link set s0 up
+          for n in client server; do
+            test -z "$(ip -n "$n" route show default)"
+            test -z "$(ip -n "$n" -6 addr show)"
+            ip -n "$n" link show
+          done
+          ip netns exec server python3 -u - <<'PY' &
+          import socket, selectors, time
+          sel=selectors.DefaultSelector()
+          for addr,port in [('192.0.2.2',8080),('192.0.2.2',8081),('192.0.2.3',8080)]:
+              s=socket.socket(); s.bind((addr,port)); s.listen(); sel.register(s,selectors.EVENT_READ)
+          open("/tmp/tg01-ready", "x").close()
+          end=time.monotonic()+20
+          while time.monotonic()<end:
+              for key,_ in sel.select(1):
+                  c,_=key.fileobj.accept()
+                  with c: c.sendall(b'fixture')
+          PY
+          for attempt in {1..50}; do
+            [[ -f /tmp/tg01-ready ]] && break
+            sleep .1
+          done
+          test -f /tmp/tg01-ready
+          ip netns exec client python3 - <<'PY'
+          import socket, errno
+          with socket.create_connection(('192.0.2.2',8080),2) as s:
+              assert s.makefile('rb').read(7)==b'fixture'
+          print('ALLOWED_PACKET_PASS')
+          # Synthetic resolver answers only; no DNS packets or external lookup.
+          from unittest.mock import patch
+          def fixture_connect(approved, answers, observed):
+              if approved is not True or type(answers) is not tuple or answers != ('192.0.2.2',):
+                  raise PermissionError('fixture approval required')
+              if type(observed) is not tuple or observed != answers:
+                  raise PermissionError('DNS snapshot changed')
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+                  conn.settimeout(2)
+                  conn.connect((answers[0],8080))
+                  assert conn.makefile('rb').read(7)==b'fixture'
+          fixture_connect(True, ('192.0.2.2',), ('192.0.2.2',))
+          with patch.object(socket, 'socket', side_effect=AssertionError('denied request opened socket')):
+              for approved, initial, observed in [
+                  (False, ('192.0.2.2',), ('192.0.2.2',)),
+                  (True, ('192.0.2.3',), ('192.0.2.3',)),
+                  (True, ('192.0.2.2',), ('192.0.2.3',)),
+                  (True, ('192.0.2.2',), ('192.0.2.2','192.0.2.3')),
+                  (True, ('192.0.2.2',), ('127.0.0.1',)),
+                  (True, ('192.0.2.2',), ('169.254.169.254',)),
+                  (True, ('192.0.2.2',), ('::ffff:192.0.2.2',)),
+                  (True, ('192.0.2.2',), ()),
+              ]:
+                  try: fixture_connect(approved,initial,observed)
+                  except PermissionError: pass
+                  else: raise AssertionError('unexpected approval')
+          print('SYNTHETIC_BINDING_NEGATIVES_PASS')
+          with patch.object(socket, 'getaddrinfo', side_effect=AssertionError('unexpected DNS lookup')):
+              fixture_connect(True, ('192.0.2.2',), ('192.0.2.2',))
+          print('PINNED_NUMERIC_CONNECTION_PASS')
+          try:
+              with socket.socket(socket.AF_INET6) as v6:
+                  v6.settimeout(1); v6.connect(('2001:db8::2',8080))
+          except OSError as exc:
+              assert exc.errno in (errno.ENETUNREACH, errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL), exc
+              print('IPV6_DENIED_PASS')
+          else: raise AssertionError('IPv6 connected')
+          for target in [('192.0.2.2',8081),('192.0.2.3',8080)]:
+              try: s=socket.create_connection(target,1)
+              except TimeoutError: print('DENIED_PACKET_PASS',target)
+              else: s.close(); raise AssertionError(target)
+          with socket.create_connection(('192.0.2.2',8080),2) as s:
+              assert s.makefile('rb').read(7)==b'fixture'
+          PY
+          ip netns exec client nft list ruleset
+          ip netns exec client nft -j list chain inet tg output | python3 -c 'import json,sys; a=json.load(sys.stdin); assert any(e.get("counter",{}).get("packets",0)>=2 for x in a["nftables"] for e in x.get("rule",{}).get("expr",[]))'
+          echo DROP_COUNTER_PASS
+          LAB
