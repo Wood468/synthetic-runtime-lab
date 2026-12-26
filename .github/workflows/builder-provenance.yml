@@ -1,0 +1,36 @@
+name: Official builder provenance
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  manifest:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve and verify public registry manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import urllib.request, json, hashlib, re
+          token=json.load(urllib.request.urlopen('https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/docker:pull',timeout=20))['token']
+          def manifest(ref):
+              req=urllib.request.Request('https://registry-1.docker.io/v2/library/docker/manifests/'+ref,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'})
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  raw=r.read(4000001)
+                  digest='sha256:'+hashlib.sha256(raw).hexdigest()
+                  if len(raw)>4000000 or r.headers.get('Docker-Content-Digest')!=digest: raise RuntimeError('manifest integrity')
+              if ref.startswith('sha256:') and ref!=digest: raise RuntimeError('descriptor mismatch')
+              return digest,json.loads(raw)
+          index,obj=manifest('29.8.2-cli')
+          matches=[m for m in obj['manifests'] if m.get('platform',{}).get('os')=='linux' and m.get('platform',{}).get('architecture')=='amd64']
+          if len(matches)!=1: raise RuntimeError('ambiguous platform')
+          ref=matches[0]['digest']
+          if not re.fullmatch('sha256:[0-9a-f]{64}',ref): raise RuntimeError('invalid digest')
+          digest,child=manifest(ref)
+          print('INDEX_DIGEST='+index)
+          print('AMD64_DIGEST='+digest)
+          print('CONFIG_DIGEST='+child['config']['digest'])
+          print('BUILDER_MANIFEST_INTEGRITY_PASS')
+          PY
