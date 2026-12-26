@@ -17,7 +17,7 @@ jobs:
           tag=synthetic-lifecycle:local
           name=synthetic-lifecycle
           vol=synthetic-state
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$vol" >/dev/null 2>&1 || true; docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
+          trap 'docker logs "$name" 2>&1 || true; docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$vol" >/dev/null 2>&1 || true; docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
           mkdir -p "$root/bin" "$root/proc" "$root/state"
           for bin in sh sleep cat sync; do
             cp -L "/bin/$bin" "$root/bin/$bin"
@@ -26,7 +26,8 @@ jobs:
           tar -C "$root" -cf - . | docker import - "$tag" >/dev/null
           docker volume create "$vol" >/dev/null
           opts=(--pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --mount "type=volume,src=$vol,dst=/state")
-          docker run -d --name "$name" "${opts[@]}" "$tag" /bin/sh -c 'echo committed > /state/checkpoint; sync; exec /bin/sleep 120' >/dev/null
+          docker run --rm "${opts[@]}" "$tag" /bin/sh -ec 'echo committed > /state/checkpoint; /bin/sync; test "$(/bin/cat /state/checkpoint)" = committed'
+          docker run -d --name "$name" "${opts[@]}" "$tag" /bin/sh -ec 'test "$(/bin/cat /state/checkpoint)" = committed; exec /bin/sleep 120' >/dev/null
           for i in {1..20}; do
             if docker exec "$name" /bin/sh -c 'test "$(cat /state/checkpoint)" = committed'; then break; fi
             sleep 1
@@ -45,6 +46,7 @@ jobs:
           test "$(docker inspect -f '{{.State.Running}}' "$name")" = false
           echo STOP_PASS
       - name: KVM access probe
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
