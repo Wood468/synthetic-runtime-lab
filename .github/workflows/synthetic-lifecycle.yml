@@ -1,0 +1,66 @@
+name: Synthetic lifecycle and KVM
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  lifecycle:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Isolated synthetic lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          root=$(mktemp -d)
+          tag=synthetic-lifecycle:local
+          name=synthetic-lifecycle
+          vol=synthetic-state
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$vol" >/dev/null 2>&1 || true; docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
+          mkdir -p "$root/bin" "$root/proc" "$root/state"
+          for bin in sh sleep cat sync; do
+            cp -L "/bin/$bin" "$root/bin/$bin"
+            while read -r lib; do cp -L --parents "$lib" "$root"; done < <(ldd "/bin/$bin" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
+          done
+          tar -C "$root" -cf - . | docker import - "$tag" >/dev/null
+          docker volume create "$vol" >/dev/null
+          opts=(--pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --mount "type=volume,src=$vol,dst=/state")
+          docker run -d --name "$name" "${opts[@]}" "$tag" /bin/sh -c 'echo committed > /state/checkpoint; sync; exec /bin/sleep 120' >/dev/null
+          for i in {1..20}; do
+            if docker exec "$name" /bin/sh -c 'test "$(cat /state/checkpoint)" = committed'; then break; fi
+            sleep 1
+          done
+          docker exec "$name" /bin/sh -c 'test "$(cat /state/checkpoint)" = committed'
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$name")" = none
+          docker exec "$name" /bin/sh -c 'while read -r iface rest; do case "$iface" in *:) test "$iface" = lo: || exit 1;; esac; done < /proc/net/dev; if echo bad > /forbidden; then exit 1; fi'
+          echo ISOLATION_PASS
+          docker kill --signal KILL "$name" >/dev/null
+          test "$(docker wait "$name")" = 137
+          docker rm "$name" >/dev/null
+          docker run --rm "${opts[@]}" "$tag" /bin/sh -c 'test "$(cat /state/checkpoint)" = committed'
+          echo CRASH_PERSISTENCE_PASS
+          docker run -d --name "$name" "${opts[@]}" "$tag" /bin/sleep 120 >/dev/null
+          docker stop -t 3 "$name" >/dev/null
+          test "$(docker inspect -f '{{.State.Running}}' "$name")" = false
+          echo STOP_PASS
+      - name: KVM access probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          if test -e /dev/kvm; then
+            stat -c '%a %U %G' /dev/kvm
+            sudo -n python3 - <<'PY'
+          import os, fcntl
+          try:
+              with open('/dev/kvm','r+b',buffering=0) as dev:
+                  assert fcntl.ioctl(dev,0xAE00,0)==12
+                  vm=fcntl.ioctl(dev,0xAE01,0)
+                  os.close(vm)
+                  print('PRIVILEGED_KVM_CREATE_VM_PASS')
+          except (OSError,AssertionError) as exc:
+              print('PRIVILEGED_KVM_UNAVAILABLE',type(exc).__name__)
+          PY
+          else
+            echo KVM_DEVICE_ABSENT
+          fi
