@@ -75,20 +75,12 @@ jobs:
           s.sendall(b"login\r")
           expect(rb"# ",30)
           # Fixed read-only commands; marker split prevents command echo matching.
-          s.sendall(b"printf 'LAB_%s\\n' BEGIN; cat /etc/os-release; systemctl is-active docker; docker ps --format '{{.Names}} {{.Status}}'; printf 'LAB_%s\\n' END\r")
+          s.sendall(b"printf 'LAB_%s\\n' BEGIN; cat /etc/os-release; systemctl is-active docker; docker ps; printf 'LAB_%s\\n' END\r")
           expect(rb"LAB_BEGIN\r?\n",30)
           out=expect(rb"LAB_END\r?\n",30)
           print(out.decode(errors="replace"))
-          if not re.search(rb'(?m)^VERSION_ID="?18\.4"?\r?
-        if: always()
-        shell: bash
-        run: rm -rf "$RUNNER_TEMP/haos-lab"
-,out): raise RuntimeError("OS version not confirmed")
-          if not re.search(rb'(?m)^active\r?
-        if: always()
-        shell: bash
-        run: rm -rf "$RUNNER_TEMP/haos-lab"
-,out): raise RuntimeError("Docker not active")
+          if not re.search(rb'(?m)^VERSION_ID="?18\.4"?\r?$',out): raise RuntimeError("OS version not confirmed")
+          if not re.search(rb'(?m)^active\r?$',out): raise RuntimeError("Docker not active")
           print("OFFLINE_OS_DOCKER_PASS")
           PY
       - name: Remove disposable guest
