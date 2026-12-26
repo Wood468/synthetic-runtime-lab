@@ -1,0 +1,44 @@
+name: Synthetic runtime capability
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  capability:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Probe local capabilities only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          uname -m
+          free -m
+          df -h /
+          docker version --format '{{.Server.Version}}'
+          # Build a synthetic root filesystem from trusted runner binaries.
+          root=$(mktemp -d)
+          tag=synthetic-capability:local
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
+          mkdir -p "$root/bin"
+          cp /bin/true "$root/bin/true"
+          while read -r lib; do
+            cp -L --parents "$lib" "$root"
+          done < <(ldd /bin/true | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u)
+          tar -C "$root" -cf - . | docker import - "$tag" >/dev/null
+          timeout 30 docker run --rm --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534 "$tag" /bin/true
+          echo DOCKER_EXECUTION_PASS
+          python3 - <<'PY'
+          import os, fcntl
+          try:
+              with open('/dev/kvm', 'r+b', buffering=0) as dev:
+                  version = fcntl.ioctl(dev, 0xAE00, 0)
+                  assert version == 12
+                  vm = fcntl.ioctl(dev, 0xAE01, 0)
+                  os.close(vm)
+                  print('KVM_CREATE_VM_PASS')
+          except (OSError, AssertionError) as exc:
+              print('KVM_UNAVAILABLE:', type(exc).__name__)
+          PY
+          command -v qemu-system-x86_64 || echo QEMU_NOT_INSTALLED
